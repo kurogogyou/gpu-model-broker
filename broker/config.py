@@ -7,6 +7,7 @@ at startup.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -114,7 +115,10 @@ def load(path: Path | str | None = None) -> BrokerConfig:
     Override path for tests via the BROKER_ROLES_YAML env var or explicit arg.
     """
     if path is None:
-        # Default: repo_root/config/roles.yaml (broker/ is one level below repo_root)
-        path = Path(__file__).resolve().parent.parent / "config" / "roles.yaml"
+        # Per-host file (MIKASA's T1000: config/roles-mikasa.yaml), else the shared default.
+        # The docstring promised this env var before the code read it (fixed 2026-12-20).
+        path = os.environ.get("BROKER_ROLES_YAML") or (
+            # Default: repo_root/config/roles.yaml (broker/ is one level below repo_root)
+            Path(__file__).resolve().parent.parent / "config" / "roles.yaml")
     raw = yaml.safe_load(Path(path).read_text())
     return BrokerConfig(**raw)

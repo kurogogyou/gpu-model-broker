@@ -6,13 +6,16 @@ Written 2026-10-28; revise at the Triton adoption spike. One place for the routi
 
 | Tier | Host | Serves | When | Selected by |
 |---|---|---|---|---|
-| 1 | **Scully**, RTX 3090 (5060 Ti joining for Strata-style engines) | embed, rerank, transcribe, LLM roles | Scully is on | `gpu-broker-tunnel@scully` (MIKASA's default) |
-| 2 | **SASHA**, RTX 3060 12 GB, off between jobs | embed, rerank, transcribe | Batch jobs while Scully is off | `gpu_job.sh` wakes it and switches to `gpu-broker-tunnel@sasha` |
-| 3 | **MIKASA CPU**, i7-10700 (AVX2, no VNNI) | embed (queries), rerank (reduced candidate pool) | No broker answers: interactive search only, never ingest | RAGLite MCP server per search, on a failed broker `/health` |
+| 0 | **MIKASA**, T1000 8 GB (since 2026-12-20) | embed, rerank (fp32), transcribe (int8) | Default: interactive search, deltas up to 250 docs, the 02:00 nightly, Colette's transcriptions | `gpu-broker.service` on MIKASA, `config/roles-mikasa.yaml` (`BROKER_ROLES_YAML`) |
+| 1 | **Scully**, RTX 3090 (5060 Ti joining for Strata-style engines) | embed, rerank, transcribe, LLM roles | Heavy jobs (`--full`, >250 docs, `gpu_job.sh --heavy`) while Scully is on | `gpu_job.sh` switches to `gpu-broker-tunnel@scully` |
+| 2 | **SASHA**, RTX 3060 12 GB, off between jobs | embed, rerank, transcribe | Heavy jobs while Scully is off | `gpu_job.sh` wakes it and switches to `gpu-broker-tunnel@sasha` |
+| 3 | **MIKASA CPU**, i7-10700 (AVX2, no VNNI) | embed (queries), rerank (reduced candidate pool) | No broker answers (or a transcription holds the T1000): interactive search only, never ingest | RAGLite MCP server per search, on a failed broker `/health` |
 
 Interactive search never wakes a host: a wake costs ~35 s before the broker answers plus a cold model load (SASHA: embed ~23 s, rerank ~19 s), longer than the CPU tier. Batch work never runs on the CPU tier: bulk embedding there is ~3 chunks/s against ~130 (3060) and ~320 (3090).
 
 Scully now powers off and wakes on command like SASHA (remote `poweroff` via a sudoers rule scoped to that one command; WoL to SSH ~40 s), so "Scully is on" is a choice. With the planned dual-GPU Scully the routing can go by job weight: wake Scully for heavy or LLM work, SASHA for light batch work, and keep both off otherwise. That decision waits for the wall-meter comparison.
+
+**Tier 0 mechanics (2026-12-20).** The local broker and the tunnel instances share 127.0.0.1:8081/8082/8083/8090 and `Conflicts=` each other, so exactly one owns them and no client changes code. `gpu_job.sh` stops the current owner before starting the next (a `Conflicts=` swap starts the new unit while the old one is still stopping, and the tunnel's binds failed against it), and waits until `/status` reports the expected card. `raglite_ingest.py` exits 75 when the broker card is a T1000 and the job is `--full` or over 250 docs (`BRAIN_INGEST_SMALL_GPU_MAX_DOCS`); `gpu_job.sh` then reruns an auto-routed job once on Scully, or SASHA when Scully is down. On the T1000 transcribe evicts embed/rerank (they do not fit together), so a transcription interrupts any ingest in flight and searches drop to tier 3 meanwhile. Measured on the T1000: equivalence vs the 3090 min cosine 0.999986, top-10 30/30, rerank top-1/top-5 identical; embed 96×160 6.2 s, rerank N=20 1.6 s; search 4–8 s warm; ingest 1.6 chunks/s on the first nightly (7.5–9 in the earlier bench, with the card hot and the front case fan dead); transcription with diarization ~4.8x realtime. Details: brain vault `Mind/projects/active/gpu-broker-upgrade/context/mikasa-local-broker-2026-12.md`.
 
 ## Measurements (2026-10-28)
 
@@ -51,7 +54,7 @@ Per unit of work Scully is ~25 % cheaper and 2.4× faster; SASHA wins only on id
 | Piece | Location | Why there |
 |---|---|---|
 | VRAM budgets, placement, cold start, idle unload | this repo, `broker/` | per host; one checkout and one `config/roles.yaml` for every host, each activating the `cards:` entry for its card; `gpu_selector` lists are ordered preferences |
-| Host selection for batch jobs | brain vault `Mind/tools/host/gpu_job.sh` + `gpu-broker-tunnel@.service` (on MIKASA) | neither host's broker can see the other; the choice is made where the job runs |
+| Host selection for batch jobs | brain vault `Mind/tools/host/gpu_job.sh` + `gpu-broker.service` / `gpu-broker-tunnel@.service` (on MIKASA) | neither host's broker can see the other; the choice is made where the job runs |
 | CPU fallback server | this repo, `containers/encoder-cpu/` (runs on MIKASA) | same wire formats as the GPU workers, so the client switches by base URL |
 | CPU fallback trigger | brain vault `Mind/tools/brain-rag/raglite_mcp_server.py` | the fallback must work exactly when the broker path is down, so it cannot depend on a broker |
 | Remote power | `/etc/sudoers.d/90-mario-poweroff` on Scully and SASHA, WoL from MIKASA `~/bin/wake`, and `transcribe_remote.sh`'s boot-id lease in the `ai-transcriber` repo | decided per client, never by the broker, which is the one process that can see every client on a host. ⚠️ Does not survive a second concurrent client: [`power-orchestration.md`](power-orchestration.md) |

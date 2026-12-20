@@ -1,0 +1,69 @@
+# gpu-broker roles for MIKASA's NVIDIA T1000 8GB (TU117, sm_75, 50 W).
+#
+# Selected with BROKER_ROLES_YAML=config/roles-mikasa.yaml in MIKASA's unit, so
+# Scully and SASHA keep config/roles.yaml untouched. Same images, same baked
+# weights; only precision, batch and residency differ.
+#
+# WHY A SEPARATE FILE (2026-12-20). TU117 has no tensor cores: cuBLAS fp16 takes
+# a slow path (270 GFLOPS fp16 vs 2,071 fp32 measured), and Whisper float16 ran
+# 3.3x realtime against 15x for int8_float32. So the encoders run fp32 and
+# Whisper int8 -- per-role env that would be wrong on the 3090, hence a file of
+# its own rather than per-host keys in roles.yaml.
+#
+# THE 8 GiB MODEL. This is the 1070 situation again, with fp32 encoders:
+# embed + rerank co-reside (~4.6 GiB peak allocated, measured), transcribe does
+# not fit beside them and evicts both. Figures below are first estimates from
+# the 2026-12-20 scratch benchmarks (one process, torch allocator), to be
+# re-measured per container and corrected here.
+#
+# Benchmarks and context:
+#   Mind/projects/active/gpu-broker-upgrade/context/mikasa-t1000-encoder-card-runbook-2026-12.md § 7
+#   Mind/projects/active/gpu-broker-upgrade/context/mikasa-local-broker-2026-12.md
+
+roles:
+  embed:
+    gpu_selector: "T1000"
+    image: gpu-broker/tei-embed:0.2.0
+    port: 8081
+    loaded_mb: 2600            # bge-m3 fp32 2.27 GB + CUDA context
+    activation_mb_estimate: 1500
+    idle_shutdown_seconds: 300
+    co_resident_with: [rerank]
+    env:
+      TEI_DTYPE: "fp32"
+    enabled: true
+  rerank:
+    gpu_selector: "T1000"
+    image: gpu-broker/bge-reranker:0.2.0
+    port: 8082
+    loaded_mb: 2600            # bge-reranker-v2-m3 fp32 + CUDA context
+    activation_mb_estimate: 800
+    idle_shutdown_seconds: 300
+    co_resident_with: [embed]
+    implies: [embed]
+    env:
+      RERANK_DTYPE: "fp32"
+    enabled: true
+  transcribe:
+    gpu_selector: "T1000"
+    image: gpu-broker/whisperx-server:0.3.0
+    port: 8083
+    loaded_mb: 0               # lazy on /acquire
+    activation_mb_estimate: 5800   # large-v3 int8 4.5 GiB measured + alignment/diarization
+    idle_shutdown_seconds: 30
+    co_resident_with: []
+    evict_on_acquire: [embed, rerank]
+    env:
+      WHISPERX_COMPUTE_TYPE: "int8_float32"
+      WHISPERX_DEFAULT_BATCH_SIZE: "4"
+    default_extra_args:
+      - "--batch_size"
+      - "4"
+    enabled: true
+
+gpu:
+  cards:
+    "T1000":
+      # No display attached; persistence mode on. Reserve covers the driver
+      # hold-back plus headroom: budget 8192 - 768 = 7424 MiB.
+      reserved_for_host_mb: 768

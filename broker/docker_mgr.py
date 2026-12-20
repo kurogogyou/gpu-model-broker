@@ -175,9 +175,12 @@ class DockerManager:
             # readlink -f before POSTing, which resolves the symlink to its
             # /mnt/bigrepo/bigrepo backing). RO is safe — whisperx writes
             # nothing to its input path.
-            volumes["/home/mario"] = {"bind": "/home/mario", "mode": "ro"}
-            volumes["/opt/brain"] = {"bind": "/opt/brain", "mode": "ro"}
-            volumes["/mnt/bigrepo"] = {"bind": "/mnt/bigrepo", "mode": "ro"}
+            # Only paths that exist on THIS host: /mnt/bigrepo is SASHA/Scully only,
+            # and rootless Docker (MIKASA) cannot create a missing bind source
+            # (2026-12-20: "mkdir /mnt/bigrepo: permission denied").
+            for p in ("/home/mario", "/opt/brain", "/mnt/bigrepo"):
+                if os.path.isdir(p):
+                    volumes[p] = {"bind": p, "mode": "ro"}
 
         # Config-driven mounts + env (roles.yaml `volumes:` / `env:`), applied
         # after the hardcoded ones so a role can override if it ever needs to.
